@@ -102,44 +102,53 @@ impl WtypeOutput {
         Ok(())
     }
 
-    /// Type a single chunk in one wtype invocation
-    async fn type_text_chunk(&self, text: &str) -> Result<(), OutputError> {
-        if text.is_empty() {
-            return Ok(());
-        }
-
-        let mut cmd = Command::new("wtype");
-        let mut debug_args = vec!["wtype".to_string()];
+    /// wtype arguments for typing text. The text itself is read from stdin
+    /// (`-`), never passed as an argument: arguments are visible in
+    /// `/proc/<pid>/cmdline` to every process of the same user, and dictated
+    /// text is private.
+    fn type_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
 
         // Add pre-typing delay if configured (helps prevent first character drop)
         if self.pre_type_delay_ms > 0 {
-            cmd.arg("-s").arg(self.pre_type_delay_ms.to_string());
-            debug_args.push(format!("-s {}", self.pre_type_delay_ms));
+            args.extend(["-s".to_string(), self.pre_type_delay_ms.to_string()]);
         }
 
         // Add inter-keystroke delay if configured
         if self.type_delay_ms > 0 {
-            cmd.arg("-d").arg(self.type_delay_ms.to_string());
-            debug_args.push(format!("-d {}", self.type_delay_ms));
+            args.extend(["-d".to_string(), self.type_delay_ms.to_string()]);
         }
 
         // Add Shift prefix to prevent first CJK character drop in some apps
         if self.shift_prefix {
-            cmd.arg("-P").arg("Shift_L").arg("-p").arg("Shift_L");
-            debug_args.push("-P Shift_L -p Shift_L".to_string());
+            args.extend(["-P", "Shift_L", "-p", "Shift_L"].map(String::from));
         }
 
-        debug_args.push("--".to_string());
-        debug_args.push(format!("\"{}\"", text.chars().take(20).collect::<String>()));
-        tracing::debug!("Running: {}", debug_args.join(" "));
+        args.push("-".to_string());
+        args
+    }
 
-        let output = cmd
-            .arg("--")
-            .arg(text)
+    /// Type a single chunk in one wtype invocation
+    async fn type_text_chunk(&self, text: &str) -> Result<(), OutputError> {
+        use tokio::io::AsyncWriteExt;
+
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        let args = self.type_args();
+        tracing::debug!(
+            chars = text.chars().count(),
+            "Running: wtype {}",
+            args.join(" ")
+        );
+
+        let mut child = Command::new("wtype")
+            .args(&args)
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
-            .await
+            .spawn()
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     OutputError::WtypeNotFound
@@ -147,6 +156,22 @@ impl WtypeOutput {
                     OutputError::InjectionFailed(e.to_string())
                 }
             })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .await
+                .map_err(|e| OutputError::InjectionFailed(format!("wtype stdin failed: {}", e)))?;
+            stdin
+                .shutdown()
+                .await
+                .map_err(|e| OutputError::InjectionFailed(format!("wtype stdin failed: {}", e)))?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|e| OutputError::InjectionFailed(e.to_string()))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -358,5 +383,17 @@ mod tests {
             let unique: HashSet<char> = chunk.chars().collect();
             assert!(unique.len() <= WTYPE_MAX_UNIQUE_CHARS);
         }
+    }
+
+    #[test]
+    fn type_args_uses_stdin_and_preserves_flags() {
+        let plain = WtypeOutput::new(false, None, 1, 0, false, false);
+        assert_eq!(plain.type_args(), vec!["-d", "1", "-"]);
+
+        let full = WtypeOutput::new(false, None, 2, 15, false, true);
+        assert_eq!(
+            full.type_args(),
+            vec!["-s", "15", "-d", "2", "-P", "Shift_L", "-p", "Shift_L", "-"]
+        );
     }
 }
