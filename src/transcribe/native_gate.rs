@@ -15,8 +15,8 @@ use voxasr::silero_vad::{SileroState, SileroVad, WINDOW_SAMPLES};
 pub const PRE_ROLL_FRAMES: usize = 24;
 /// 2 × 32 ms = 64 ms consecutive frames above `threshold` to enter speaking.
 pub const ONSET_FRAMES: usize = 2;
-/// 22 × 32 ms = 704 ms consecutive quiet frames to close an utterance.
-pub const SILENCE_HANGOVER_FRAMES: usize = 22;
+/// 16 × 32 ms = 512 ms consecutive quiet frames to close an utterance.
+pub const SILENCE_HANGOVER_FRAMES: usize = 16;
 /// 625 × 32 ms = 20 s of continuous speech switches to the soft endpoint.
 pub const SOFT_CAP_FRAMES: usize = 625;
 /// 4 × 32 ms = 128 ms quiet closes an aged segment cleanly instead of splitting a word.
@@ -512,5 +512,52 @@ mod tests {
             &events[0],
             StreamingEvent::Final { text, segment_id: 1 } if text == "long"
         ));
+    }
+
+    #[test]
+    fn append_only_updates_never_emit_backspaces() {
+        struct AppendStream {
+            step: usize,
+        }
+        impl StreamSink for AppendStream {
+            fn feed(&mut self, _samples: &[f32]) -> Result<Option<String>, TranscribeError> {
+                self.step += 1;
+                match self.step {
+                    1 => Ok(Some("Hello".into())),
+                    2 => Ok(Some("Hello world".into())),
+                    3 => Ok(Some("Hello world today.".into())),
+                    _ => Ok(None),
+                }
+            }
+            fn flush(&mut self) -> Result<String, TranscribeError> {
+                Ok("Hello world today.".into())
+            }
+        }
+
+        let mut gate = SileroStreamGate::new(0.5, || Ok(AppendStream { step: 0 }), |_| 0.9);
+        let mut events = Vec::new();
+        for _ in 0..8 {
+            gate.push_chunk(&frame(0.9), &mut |e| {
+                events.push(e);
+                true
+            })
+            .unwrap();
+        }
+        gate.finish(&mut |e| {
+            events.push(e);
+            true
+        })
+        .unwrap();
+
+        assert!(!events.is_empty());
+        for ev in &events {
+            assert!(
+                !matches!(
+                    ev,
+                    StreamingEvent::RevisePartial { .. } | StreamingEvent::Replace { .. }
+                ),
+                "unexpected backspace event: {ev:?}"
+            );
+        }
     }
 }
