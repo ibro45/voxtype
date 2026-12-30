@@ -15,25 +15,25 @@ use std::collections::HashSet;
 use std::process::Stdio;
 use tokio::process::Command;
 
-/// Maximum unique characters per `wtype` invocation for non-ASCII text (#695).
+/// Maximum unique characters per `wtype` invocation (#695).
 ///
 /// Upstream `wtype` (atx/wtype#71) builds a temporary XKB keymap by assigning
 /// each unique character in one invocation to sequential evdev keycodes
 /// starting at 1 (XKB keycode 9). Clients that inspect physical keycodes
 /// instead of keysyms interpret keycode 14 (XKB 22) as BackSpace, 15 (XKB 23)
-/// as Tab, and higher keycodes as Enter, modifiers, or function keys. Leaving
-/// one slot for `Shift_L` when `shift_prefix` is enabled caps safe unique
-/// characters per call at 12.
+/// as Tab, and higher keycodes as Enter, `[`, `]`, `a..j`, modifiers, or
+/// function keys. Leaving one slot for `Shift_L` when `shift_prefix` is
+/// enabled caps safe unique characters per call at 12.
 const WTYPE_MAX_UNIQUE_CHARS: usize = 12;
 
-/// Split non-ASCII text into slices whose unique character count stays within
-/// `max_unique`, so `wtype`'s temporary keymap never reaches BackSpace/Tab or
-/// modifier keycodes. Pure ASCII text is returned as a single slice.
+/// Split text (both ASCII and non-ASCII) into slices whose unique character
+/// count stays within `max_unique`, so `wtype`'s temporary keymap never
+/// reaches BackSpace/Tab/bracket/letter or modifier keycodes.
 fn chunk_for_wtype_keymap(text: &str, max_unique: usize) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
     }
-    if text.is_ascii() || max_unique == 0 {
+    if max_unique == 0 {
         return vec![text];
     }
 
@@ -328,12 +328,24 @@ mod tests {
     }
 
     #[test]
-    fn chunk_for_wtype_keymap_leaves_ascii_unchanged() {
-        let ascii = "The quick brown fox jumps over the lazy dog 0123456789!";
+    fn chunk_for_wtype_keymap_caps_unique_chars_in_ascii() {
+        let short = "hello world";
         assert_eq!(
-            chunk_for_wtype_keymap(ascii, WTYPE_MAX_UNIQUE_CHARS),
-            vec![ascii]
+            chunk_for_wtype_keymap(short, WTYPE_MAX_UNIQUE_CHARS),
+            vec![short]
         );
+        let ascii = "The quick brown fox jumps over the lazy dog 0123456789!";
+        let chunks = chunk_for_wtype_keymap(ascii, WTYPE_MAX_UNIQUE_CHARS);
+        assert!(chunks.len() > 1, "expected multiple chunks, got {chunks:?}");
+        assert_eq!(chunks.concat(), ascii);
+        for chunk in &chunks {
+            let unique: HashSet<char> = chunk.chars().collect();
+            assert!(
+                unique.len() <= WTYPE_MAX_UNIQUE_CHARS,
+                "chunk {chunk:?} had {} unique chars (max {WTYPE_MAX_UNIQUE_CHARS})",
+                unique.len()
+            );
+        }
     }
 
     #[test]
