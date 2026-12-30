@@ -306,6 +306,7 @@ pub struct NativeTranscriber {
     inner: Arc<Inner>,
     short_clips_are_cheap: bool,
     parakeet_stream: Option<voxasr::ParakeetStreamConfig>,
+    vad_gate: Option<(Arc<voxasr::silero_vad::SileroVad>, f32)>,
     reaper: Option<Arc<Stop>>,
 }
 
@@ -534,8 +535,18 @@ impl NativeTranscriber {
             // padding), so a short clip costs proportionally less.
             short_clips_are_cheap,
             parakeet_stream: None,
+            vad_gate: None,
             reaper,
         }
+    }
+
+    /// Attach a Silero VAD gate to keep silence away from live Parakeet streaming.
+    pub fn with_vad_gate(
+        mut self,
+        vad_gate: Option<(Arc<voxasr::silero_vad::SileroVad>, f32)>,
+    ) -> Self {
+        self.vad_gate = vad_gate;
+        self
     }
 }
 
@@ -985,7 +996,7 @@ impl Transcriber for NativeTranscriber {
 
 /// Diff two cumulative transcripts and return `(backspace_chars, suffix)` for
 /// streaming revision/delta emission.
-fn diff_cumulative(prev: &str, next: &str) -> (usize, String) {
+pub(super) fn diff_cumulative(prev: &str, next: &str) -> (usize, String) {
     let common_bytes = prev
         .char_indices()
         .zip(next.char_indices())
@@ -1012,6 +1023,92 @@ impl super::StreamingTranscriber for NativeTranscriber {
             state.last_use = Some(Instant::now());
             state.loaded.as_ref().expect("loaded above").model.clone()
         };
+
+        if let Some((vad, threshold)) = self.vad_gate.clone() {
+            let (events_tx, events_rx) = tokio::sync::mpsc::channel(64);
+            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+            let inner = self.inner.clone();
+
+            struct VoxasrStreamSink(voxasr::ParakeetStream);
+            impl super::native_gate::StreamSink for VoxasrStreamSink {
+                fn feed(&mut self, samples: &[f32]) -> Result<Option<String>, TranscribeError> {
+                    self.0
+                        .feed(samples)
+                        .map_err(|e| TranscribeError::InferenceFailed(e.to_string()))
+                }
+                fn flush(&mut self) -> Result<String, TranscribeError> {
+                    self.0
+                        .flush()
+                        .map(|tr| tr.text)
+                        .map_err(|e| TranscribeError::InferenceFailed(e.to_string()))
+                }
+            }
+
+            let task = tokio::task::spawn_blocking(move || {
+                let scorer = super::native_gate::make_silero_scorer(vad);
+                let lang = inner.language.clone();
+                let mut gate = super::native_gate::SileroStreamGate::new(
+                    threshold,
+                    || {
+                        let mut stream = model.parakeet_stream(stream_cfg).map_err(|e| {
+                            TranscribeError::InitFailed(format!(
+                                "Failed to start Parakeet stream: {e}"
+                            ))
+                        })?;
+                        if let Some(ref l) = lang {
+                            stream.set_language(Some(l)).map_err(|e| {
+                                TranscribeError::ConfigError(format!(
+                                    "Invalid stream language: {e}"
+                                ))
+                            })?;
+                        }
+                        Ok(VoxasrStreamSink(stream))
+                    },
+                    scorer,
+                );
+                let mut cancelled = false;
+                let mut stream_err = None;
+                let mut emit = |ev| events_tx.blocking_send(ev).is_ok();
+                while let Some(chunk) = samples_rx.blocking_recv() {
+                    if cancel_rx.try_recv().is_ok() {
+                        cancelled = true;
+                        break;
+                    }
+                    match gate.push_chunk(&chunk, &mut emit) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            let _ = events_tx.blocking_send(super::StreamingEvent::Error(
+                                TranscribeError::InferenceFailed(e.to_string()),
+                            ));
+                            stream_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if !cancelled && stream_err.is_none() {
+                    if let Err(e) = gate.finish(&mut emit) {
+                        let _ = events_tx.blocking_send(super::StreamingEvent::Error(
+                            TranscribeError::InferenceFailed(e.to_string()),
+                        ));
+                        stream_err = Some(e);
+                    }
+                }
+                lock(&inner.state).last_use = Some(Instant::now());
+                let _ = events_tx.blocking_send(super::StreamingEvent::Ended);
+                match stream_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            });
+
+            return Ok(super::StreamHandle {
+                events: events_rx,
+                cancel: cancel_tx,
+                task,
+            });
+        }
+
         let mut stream = model.parakeet_stream(stream_cfg).map_err(|e| {
             TranscribeError::InitFailed(format!("Failed to start Parakeet stream: {e}"))
         })?;

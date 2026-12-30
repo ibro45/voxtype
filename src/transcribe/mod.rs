@@ -40,6 +40,7 @@ pub mod guarded;
 
 /// voxtype's own inference engine, in process (CPU + Vulkan via voxasr).
 pub mod native;
+pub mod native_gate;
 
 mod cohere_chunking;
 
@@ -309,10 +310,36 @@ pub fn create_engine_transcriber(config: &Config) -> Result<Box<dyn Transcriber>
                 )
             })?;
             if is_gguf_model(&parakeet_config.model) {
-                return Ok(Box::new(native::NativeTranscriber::parakeet(
-                    parakeet_config,
-                    &config.inference,
-                )?));
+                let vad_gate = if parakeet_config.streaming
+                    && config.vad.enabled
+                    && config.vad.backend == crate::config::VadBackend::Whisper
+                {
+                    let vad_path =
+                        crate::vad::whisper_vad_model_path(&config.vad, &Config::models_dir());
+                    let bytes = std::fs::read(&vad_path).map_err(|e| {
+                        TranscribeError::InitFailed(format!(
+                            "Failed to read Silero VAD gate model {}: {e}",
+                            vad_path.display()
+                        ))
+                    })?;
+                    let vad = voxasr::silero_vad::SileroVad::from_bytes(&bytes).map_err(|e| {
+                        TranscribeError::InitFailed(format!(
+                            "Failed to load Silero VAD gate model {}: {e}",
+                            vad_path.display()
+                        ))
+                    })?;
+                    tracing::info!(
+                        "Parakeet streaming Silero VAD gate loaded from {:?}",
+                        vad_path
+                    );
+                    Some((Arc::new(vad), config.vad.threshold))
+                } else {
+                    None
+                };
+                return Ok(Box::new(
+                    native::NativeTranscriber::parakeet(parakeet_config, &config.inference)?
+                        .with_vad_gate(vad_gate),
+                ));
             }
             Err(TranscribeError::InitFailed(
                 "Parakeet ONNX models were removed in 2.0; switch to a Parakeet GGUF model (e.g. parakeet-ultra-Q8_0.gguf)"
